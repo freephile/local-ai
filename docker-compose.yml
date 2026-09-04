@@ -1,35 +1,25 @@
 # ~/local-ai/docker-compose.yml
 #
-# Local AI stack
-#   ollama          – GPU-accelerated LLM runtime          → host port 11434
-#   open-webui      – browser UI + MCP client              → host port 80 (or OPEN_WEBUI_PORT)
-#   open-terminal   – browser-accessible shell             → host port 8000
-#   mediawiki-mcp   – MediaWiki MCP server (HTTP)          → host port 3000  (/mcp endpoint)
-#   filesystem-mcp  – Filesystem MCP via supergateway      → host port 3001  (/sse + /mcp endpoints)
+# Host-only stack
+#   ollama – GPU-accelerated LLM runtime → host port 11434
+#
+# Everything else (open-webui, open-terminal, mediawiki-mcp, filesystem-mcp)
+# has moved into the sandboxed Vagrant/libvirt VM — see vm/docker-compose.yml
+# and the Vagrantfile at the repo root.
 #
 # Quick start:
 #   cp .env.example .env   # then fill in credentials
 #   docker compose up -d
 #
-# Rootless Docker note:
-#   Binding to port 80 requires: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
-#   (or set OPEN_WEBUI_PORT=8080 in .env and browse to localhost:8080)
-#
 # GPU note:
 #   Requires nvidia-container-toolkit. For rootless mode:
 #   https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#rootless-mode
-#
-# OpenWebUI MCP configuration (after stack is running):
-#   Admin Panel → Settings → Tools → Add MCP server
-#     MediaWiki:   http://mediawiki-mcp:3000/mcp
-#     Filesystem:  http://filesystem-mcp:3001/mcp   (streamable HTTP)
-#                  http://filesystem-mcp:3001/sse   (SSE fallback)
 
 services:
 
   # ── Ollama ───────────────────────────────────────────────────────────────────
-  # If Ollama is already running as a standalone container, comment out this
-  # service and set OLLAMA_BASE_URL=http://host.docker.internal:11434 in open-webui.
+  # Reached from the VM's open-webui service via the libvirt bridge gateway IP
+  # (HOST_OLLAMA_IP in .env — see vm/docker-compose.yml).
   ollama:
     image: ollama/ollama:latest
     container_name: ollama
@@ -45,165 +35,3 @@ services:
               count: all
               capabilities: [gpu]
     restart: unless-stopped
-    networks:
-      - ai
-
-  # ── Open WebUI ────────────────────────────────────────────────────────────────
-  open-webui:
-    image: ghcr.io/open-webui/open-webui:cuda
-    container_name: open-webui
-    ports:
-      - "${OPEN_WEBUI_PORT:-80}:8080"
-    environment:
-      OLLAMA_BASE_URL: http://ollama:11434
-      WEBUI_SECRET_KEY: "${WEBUI_SECRET_KEY:?WEBUI_SECRET_KEY must be set in .env}"
-      # added for debugging; remove in production
-      GLOBAL_LOG_LEVEL: "debug"
-    volumes:
-      - open_webui_data:/app/backend/data
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-    depends_on:
-      - ollama
-    restart: always
-    networks:
-      - ai
-
-  # ── Open Terminal ─────────────────────────────────────────────────────────────
-  # Web-based terminal accessible from Open WebUI or directly at http://localhost:8000
-  # Source repos at /home/user/repos inside the container.
-  open-terminal:
-    image: ghcr.io/open-webui/open-terminal:latest
-    container_name: open-terminal
-    ports:
-      - "8000:8000"
-    environment:
-      OPEN_TERMINAL_API_KEY: "${OPEN_TERMINAL_API_KEY:?OPEN_TERMINAL_API_KEY must be set in .env}"
-    volumes:
-      - open_terminal_home:/home/user
-      - /home/greg/src:/home/user/repos   # read-write: AI can edit local code
-    restart: unless-stopped
-    networks:
-      - ai
-
-  # ── MediaWiki MCP Server ──────────────────────────────────────────────────────
-  # Official image; MCP endpoint lives at /mcp (e.g. http://localhost:3000/mcp)
-  # Health/readiness: /health and /ready
-  #
-  # MCP_ALLOW_STATIC_FALLBACK=true is required here because the config uses
-  # bot passwords (username+password). This is safe for a single-user personal
-  # deployment — all writes are attributed to the bot account.
-  #
-  # If your wikis live in a Vagrant VM on a host-only network, uncomment
-  # extra_hosts below and replace the IP with your VM's address.
-  mediawiki-mcp:
-    image: ghcr.io/professionalwiki/mediawiki-mcp-server:latest
-    container_name: mediawiki-mcp
-    ports:
-      - "3000:3000"
-    environment:
-      PORT: "3000"
-      CONFIG: /app/config.json
-      MCP_ALLOW_STATIC_FALLBACK: "true"
-      # Bot credentials (substituted into config.json at runtime by the server)
-      FREEPHILE_WIKI_BOT_USERNAME: "${FREEPHILE_WIKI_BOT_USERNAME:?FREEPHILE_WIKI_BOT_USERNAME must be set in .env}"
-      FREEPHILE_WIKI_BOT_PASSWORD: "${FREEPHILE_WIKI_BOT_PASSWORD:?FREEPHILE_WIKI_BOT_PASSWORD must be set in .env}"
-      DISCGOLF_WIKI_BOT_USERNAME: "${DISCGOLF_WIKI_BOT_USERNAME:?DISCGOLF_WIKI_BOT_USERNAME must be set in .env}"
-      DISCGOLF_WIKI_BOT_PASSWORD: "${DISCGOLF_WIKI_BOT_PASSWORD:?DISCGOLF_WIKI_BOT_PASSWORD must be set in .env}"
-      # If wikis are on an internal/Vagrant/Docker-private address, list them here
-      # so the SSRF guard permits outbound connections to them:
-      MCP_TRUSTED_HOSTS: "192.168.56.56"
-      # Tell the server to trust the self-signed CA certs from meza-certs (for HTTPS to your wikis)
-      NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/meza.crt
-    volumes:
-      # Reuse the config already in your meza workspace
-      - /home/greg/src/meza/.vscode/mediawiki-mcp-config.json:/app/config.json:ro
-      # Grab the meza self-signed CA certs so the MCP server can talk to your wikis over HTTPS
-      - /home/greg/src/meza:/usr/local/share/ca-certificates:ro
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-    restart: unless-stopped
-    networks:
-      - ai
-    # Uncomment if your wiki is in a Vagrant VM (replace IP as needed):
-    extra_hosts:
-      # - "wiki.freephile.local:192.168.56.56"
-      - "host.docker.internal:host-gateway"
-
-  # ── Filesystem MCP Server ─────────────────────────────────────────────────────
-  # Wraps @modelcontextprotocol/server-filesystem (stdio) via supergateway,
-  # exposing /home/greg/src to your AI models as MCP tools.
-  #
-  # SSE endpoint:              http://localhost:3001/sse
-  # Streamable HTTP endpoint:  http://localhost:3001/mcp
-  #
-  # The server allows read+write to /repos (= /home/greg/src on the host).
-  # Change to /repos:ro in the volume below if you want read-only access.
-  filesystem-mcp:
-    image: supercorp/supergateway:latest
-    container_name: filesystem-mcp
-    ports:
-      - "3001:3001"
-    command: >-
-      --stdio "npx -y @modelcontextprotocol/server-filesystem /repos"
-      --port 3001
-      --outputTransport streamableHttp
-      --cors
-    volumes:
-      - /home/greg/src:/repos     # change to /repos:ro for read-only
-    restart: unless-stopped
-    networks:
-      - ai
-
-  # ── Diun (Docker Image Update Notifier) ────────────────────────────────────
-  # Monitors all containers and notifies when a newer image is available.
-  # Configure a notification provider via environment variables below.
-  # Docs: https://crazymax.dev/diun/
-  diun:
-    image: crazymax/diun:latest
-    container_name: diun
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - diun_data:/data
-    environment:
-      TZ: "${TZ:-America/New_York}"
-      LOG_LEVEL: "info"
-      DIUN_WATCH_WORKERS: "10"
-      DIUN_WATCH_SCHEDULE: "0 */6 * * *"   # check every 6 hours
-      DIUN_WATCH_JITTER: "30s"
-      DIUN_PROVIDERS_DOCKER: "true"
-      DIUN_PROVIDERS_DOCKER_WATCHBYDEFAULT: "true"
-      # ── Pick ONE notification provider and uncomment it ───────────────────
-      # Ntfy (self-hosted or ntfy.sh):
-      # DIUN_NOTIF_NTFY_ENDPOINT: "${DIUN_NTFY_ENDPOINT:-https://ntfy.sh}"
-      # DIUN_NOTIF_NTFY_TOPIC: "${DIUN_NTFY_TOPIC}"
-      # DIUN_NOTIF_NTFY_TOKEN: "${DIUN_NTFY_TOKEN}"
-      # Slack:
-      # DIUN_NOTIF_SLACK_WEBHOOKURL: "${DIUN_SLACK_WEBHOOK}"
-      # Email (SMTP):
-      DIUN_NOTIF_MAIL_HOST: "${DIUN_SMTP_HOST}"
-      DIUN_NOTIF_MAIL_PORT: "${DIUN_SMTP_PORT:-587}"
-      DIUN_NOTIF_MAIL_USERNAME: "${DIUN_SMTP_USER}"
-      DIUN_NOTIF_MAIL_PASSWORD: "${DIUN_SMTP_PASS}"
-      DIUN_NOTIF_MAIL_FROM: "${DIUN_SMTP_FROM}"
-      DIUN_NOTIF_MAIL_TO: "${DIUN_SMTP_TO}"
-    restart: unless-stopped
-
-# ── Networks ──────────────────────────────────────────────────────────────────
-networks:
-  ai:
-    driver: bridge
-
-# ── Volumes ───────────────────────────────────────────────────────────────────
-volumes:
-  open_webui_data:
-  open_terminal_home:
-  diun_data:

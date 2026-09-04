@@ -1,0 +1,148 @@
+# /opt/local-ai/vm/docker-compose.yml (synced from ~/local-ai/vm/docker-compose.yml)
+#
+# Runs inside the local-ai sandbox VM (see ../Vagrantfile). Ollama itself
+# stays dockerized on the host — this stack talks to it over the shared
+# 192.168.56.0/24 private network.
+#
+#   open-webui      – browser UI + MCP client              → guest/host port 8080
+#   open-terminal   – browser-accessible shell             → guest/host port 8000
+#   mediawiki-mcp   – MediaWiki MCP server (HTTP)          → host port 3000  (/mcp endpoint)
+#   filesystem-mcp  – Filesystem MCP via supergateway      → host port 3001  (/sse + /mcp endpoints)
+#
+# Brought up automatically by the Vagrantfile's shell provisioner
+# (`docker compose -f vm/docker-compose.yml --env-file .env up -d`, run from
+# /opt/local-ai), using the same .env synced in from the host repo root.
+#
+# To run compose commands by hand inside the VM, `--env-file` must point back
+# at the repo-root .env (it is NOT auto-discovered from this subdirectory):
+#   cd /opt/local-ai && docker compose -f vm/docker-compose.yml --env-file .env ps
+# Running bare `docker compose ps` from inside vm/ will fail interpolating the
+# required (`:?`) vars — there's no .env in this directory.
+#
+# NOTE: as more tools are added over time, evaluate whether each one belongs
+# here vs. being installed directly on the VM via an additional provisioning
+# script (provisioning/bootstrap.sh) — don't let this file grow without bound.
+
+# OpenWebUI MCP configuration (after stack is running):
+#·‌Admin Panel → Settings → Tools → Add MCP server
+#·‌MediaWiki:·‌·‌·‌http://mediawiki-mcp:3000/mcp
+#·‌Filesystem:·‌·‌http://filesystem-mcp:3001/mcp·‌·‌·‌(streamable·‌HTTP)#·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌http://filesystem-mcp:3001/sse·‌·‌·‌(SSE fallback)
+
+services:
+
+  # ── Open WebUI ────────────────────────────────────────────────────────────────
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    ports:
+      - "${OPEN_WEBUI_PORT:-8080}:8080"
+    environment:
+      # Reach the host's dockerized Ollama over the shared private network.
+      # HOST_OLLAMA_IP defaults to the libvirt bridge gateway address for
+      # 192.168.56.0/24 — verify/override in .env (see Vagrantfile comments).
+      OLLAMA_BASE_URL: "http://${HOST_OLLAMA_IP:-192.168.56.1}:11434"
+      WEBUI_SECRET_KEY: "${WEBUI_SECRET_KEY:?WEBUI_SECRET_KEY must be set in .env}"
+    volumes:
+      - open_webui_data:/app/backend/data
+    extra_hosts:
+      # Fallback path in case HOST_OLLAMA_IP isn't reachable.
+      - "host.docker.internal:host-gateway"
+    restart: always
+    networks:
+      - ai
+
+  # ── Open Terminal ─────────────────────────────────────────────────────────────
+  # Web-based terminal accessible from Open WebUI or directly at http://localhost:8000
+  # Source repos at /home/user/repos inside the container (NFS-synced from the
+  # host's ~/src via the Vagrantfile).
+  open-terminal:
+    image: ghcr.io/open-webui/open-terminal:latest
+    container_name: open-terminal
+    ports:
+      - "8000:8000"
+    environment:
+      OPEN_TERMINAL_API_KEY: "${OPEN_TERMINAL_API_KEY:?OPEN_TERMINAL_API_KEY must be set in .env}"
+    volumes:
+      - open_terminal_home:/home/user
+      - /home/user/repos:/home/user/repos   # read-write: AI can edit local code
+    restart: unless-stopped
+    networks:
+      - ai
+
+  # ── MediaWiki MCP Server ──────────────────────────────────────────────────────
+  # Official image; MCP endpoint lives at /mcp (e.g. http://localhost:3000/mcp)
+  # Health/readiness: /health and /ready
+  #
+  # MCP_ALLOW_STATIC_FALLBACK=true is required here because the config uses
+  # bot passwords (username+password). This is safe for a single-user personal
+  # deployment — all writes are attributed to the bot account.
+  mediawiki-mcp:
+    image: ghcr.io/professionalwiki/mediawiki-mcp-server:latest
+    container_name: mediawiki-mcp
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      CONFIG: /app/config.json
+      MCP_ALLOW_STATIC_FALLBACK: "true"
+      # Bot credentials (substituted into config.json at runtime by the server)
+      FREEPHILE_WIKI_BOT_USERNAME: "${FREEPHILE_WIKI_BOT_USERNAME:?FREEPHILE_WIKI_BOT_USERNAME must be set in .env}"
+      FREEPHILE_WIKI_BOT_PASSWORD: "${FREEPHILE_WIKI_BOT_PASSWORD:?FREEPHILE_WIKI_BOT_PASSWORD must be set in .env}"
+      DISCGOLF_WIKI_BOT_USERNAME: "${DISCGOLF_WIKI_BOT_USERNAME:?DISCGOLF_WIKI_BOT_USERNAME must be set in .env}"
+      DISCGOLF_WIKI_BOT_PASSWORD: "${DISCGOLF_WIKI_BOT_PASSWORD:?DISCGOLF_WIKI_BOT_PASSWORD must be set in .env}"
+      # The VM sits directly on Meza's 192.168.56.0/24 private network, so the
+      # wiki is reachable without any Docker host-networking tricks. Still
+      # keep this as an app-level SSRF allowlist, independent of network
+      # topology.
+      MCP_TRUSTED_HOSTS: "192.168.56.56"
+      # Trust the self-signed CA cert from the meza repo (mounted below) so
+      # HTTPS calls to the wiki succeed.
+      NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/meza.crt
+    volumes:
+      # Reuse the config already in your meza workspace (NFS-synced repos tree)
+      - /home/user/repos/meza/.vscode/mediawiki-mcp-config.json:/app/config.json:ro
+      # Grab the meza self-signed CA cert so the MCP server can talk to your wiki over HTTPS
+      - /home/user/repos/meza:/usr/local/share/ca-certificates:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - ai
+
+  # ── Filesystem MCP Server ─────────────────────────────────────────────────────
+  # Wraps @modelcontextprotocol/server-filesystem (stdio) via supergateway,
+  # exposing the synced repos tree to your AI models as MCP tools.
+  #
+  # SSE endpoint:              http://localhost:3001/sse
+  # Streamable HTTP endpoint:  http://localhost:3001/mcp
+  #
+  # The server allows read+write to /repos (= /home/user/repos in the guest).
+  # Change to /repos:ro in the volume below if you want read-only access.
+  filesystem-mcp:
+    image: supercorp/supergateway:latest
+    container_name: filesystem-mcp
+    ports:
+      - "3001:3001"
+    command: >-
+      --stdio "npx -y @modelcontextprotocol/server-filesystem /repos"
+      --port 3001
+      --outputTransport streamableHttp
+      --cors
+    volumes:
+      - /home/user/repos:/repos     # change to /repos:ro for read-only
+    restart: unless-stopped
+    networks:
+      - ai
+
+# ── Networks ──────────────────────────────────────────────────────────────────
+networks:
+  ai:
+    driver: bridge
+
+# ── Volumes ───────────────────────────────────────────────────────────────────
+volumes:
+  open_webui_data:
+  open_terminal_home:

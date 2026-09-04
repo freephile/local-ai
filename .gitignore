@@ -1,1 +1,7 @@
 .env
+
+# Vagrant/libvirt sandbox VM
+.vagrant/
+vagrantconf.yml
+Vagrantfile-extra.rb
+.migration-tmp/
