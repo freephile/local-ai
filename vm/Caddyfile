@@ -1,0 +1,18 @@
+# TLS reverse proxy for mediawiki-mcp, required by the Hosted OAuth proxy:
+# MediaWiki's OAuth2 consumer registration rejects non-HTTPS callback URLs
+# unless the host is literally localhost/127.0.0.1, and Open WebUI's backend
+# (unlike a browser) can't reach a Vagrant-forwarded localhost port at all —
+# so MCP_PUBLIC_URL needs a real, TLS-terminated, routable address instead.
+#
+# default_sni is required because clients connecting to a bare IP literal
+# (192.168.56.60) don't send an SNI extension per RFC 6066 — without this,
+# Caddy can't pick a certificate for the handshake and sends a TLS
+# "internal_error" alert immediately after the ClientHello.
+{
+	default_sni 192.168.56.60
+}
+
+https://192.168.56.60:3443 {
+	tls /certs/mediawiki-mcp.crt /certs/mediawiki-mcp.key
+	reverse_proxy mediawiki-mcp:3000
+}

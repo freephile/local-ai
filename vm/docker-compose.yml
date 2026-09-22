@@ -6,7 +6,12 @@
 #
 #   open-webui      – browser UI + MCP client              → guest/host port 8080
 #   open-terminal   – browser-accessible shell             → guest/host port 8000
-#   mediawiki-mcp   – MediaWiki MCP server (HTTP)          → host port 3000  (/mcp endpoint)
+#   mediawiki-mcp   – MediaWiki MCP server (HTTP)          → host port 3000  (/mcp endpoint, plain HTTP)
+#   mediawiki-mcp-tls – Caddy TLS front-end for mediawiki-mcp → guest port 3443 (https://192.168.56.60:3443/mcp)
+# show TCP, UDP, LISTEN socket, print process, numeric (not service names), source port of 3443
+# vagrant ssh -c 'ss -tulpn | grep 3443'
+# or
+# vagrant ssh -c 'ss -tulpn sport = :3443'
 #   filesystem-mcp  – Filesystem MCP via supergateway      → host port 3001  (/sse + /mcp endpoints)
 #
 # Brought up automatically by the Vagrantfile's shell provisioner
@@ -22,10 +27,19 @@
 # NOTE: as more tools are added over time, evaluate whether each one belongs
 # here vs. being installed directly on the VM via an additional provisioning
 # script (provisioning/bootstrap.sh) — don't let this file grow without bound.
+#
+# mediawiki-mcp-tls exists because mediawiki-mcp's Hosted OAuth proxy needs a
+# single public URL (MCP_PUBLIC_URL) reachable by BOTH the sign-in browser
+# AND Open WebUI's own backend (for OAuth discovery/DCR/token exchange) —
+# and MediaWiki's OAuth2 consumer registration rejects non-HTTPS callbacks
+# unless the host is literally localhost/127.0.0.1 (which only the browser,
+# not Open WebUI's container, can reach via a Vagrant forwarded port). See
+# vm/Caddyfile and vm/certs/ (gitignored self-signed cert, regenerate per the
+# comment in .gitignore).
 
 # OpenWebUI MCP configuration (after stack is running):
 #·‌Admin Panel → Settings → Tools → Add MCP server
-#·‌MediaWiki:·‌·‌·‌http://mediawiki-mcp:3000/mcp
+#·‌MediaWiki:·‌·‌·‌https://192.168.56.60:3443/mcp·‌·‌·‌(same URL as MCP_PUBLIC_URL, for Hosted OAuth)
 #·‌Filesystem:·‌·‌http://filesystem-mcp:3001/mcp·‌·‌·‌(streamable·‌HTTP)#·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌·‌http://filesystem-mcp:3001/sse·‌·‌·‌(SSE fallback)
 
 services:
@@ -42,8 +56,24 @@ services:
       # 192.168.56.0/24 — verify/override in .env (see Vagrantfile comments).
       OLLAMA_BASE_URL: "http://${HOST_OLLAMA_IP:-192.168.56.1}:11434"
       WEBUI_SECRET_KEY: "${WEBUI_SECRET_KEY:?WEBUI_SECRET_KEY must be set in .env}"
+      # Trust the self-signed cert on mediawiki-mcp-tls so OAuth discovery,
+      # DCR registration, and token exchange with the MCP server succeed.
+      # TWO separate HTTP client stacks are involved and neither honors the
+      # other's setting, so both env vars below are required:
+      #  - aiohttp (protected-resource/AS metadata discovery, dynamic client
+      #    registration) does NOT honor SSL_CERT_FILE — it only reads its own
+      #    AIOHTTP_CLIENT_SSL_CERT_FILE, which AIOHTTP_CLIENT_SESSION_SSL /
+      #    _TOOL_SERVER_SSL (both default "True") fall back to. See
+      #    open_webui/env.py.
+      #  - httpx (authlib's AsyncOAuth2Client, used for the actual
+      #    /authorize and token-exchange calls) DOES honor the standard
+      #    SSL_CERT_FILE env var (httpx._config.create_ssl_context, when
+      #    trust_env=True, its default) — but ignores AIOHTTP_CLIENT_SSL_CERT_FILE.
+      AIOHTTP_CLIENT_SSL_CERT_FILE: /usr/local/share/ca-certificates/mediawiki-mcp/mediawiki-mcp.crt
+      SSL_CERT_FILE: /usr/local/share/ca-certificates/mediawiki-mcp/mediawiki-mcp.crt
     volumes:
       - open_webui_data:/app/backend/data
+      - ./certs:/usr/local/share/ca-certificates/mediawiki-mcp:ro
     extra_hosts:
       # Fallback path in case HOST_OLLAMA_IP isn't reachable.
       - "host.docker.internal:host-gateway"
@@ -73,9 +103,11 @@ services:
   # Official image; MCP endpoint lives at /mcp (e.g. http://localhost:3000/mcp)
   # Health/readiness: /health and /ready
   #
-  # MCP_ALLOW_STATIC_FALLBACK=true is required here because the config uses
-  # bot passwords (username+password). This is safe for a single-user personal
-  # deployment — all writes are attributed to the bot account.
+  # vagrant-discgolf (defaultWiki) uses the Hosted OAuth proxy below, so writes
+  # are attributed to the signed-in wiki user, not a shared bot. Only one wiki
+  # can use the hosted OAuth proxy per server instance (upstream limitation),
+  # so vagrant-freephile still falls back to a bot password — hence
+  # MCP_ALLOW_STATIC_FALLBACK=true stays required.
   mediawiki-mcp:
     image: ghcr.io/professionalwiki/mediawiki-mcp-server:latest
     container_name: mediawiki-mcp
@@ -85,11 +117,29 @@ services:
       PORT: "3000"
       CONFIG: /app/config.json
       MCP_ALLOW_STATIC_FALLBACK: "true"
-      # Bot credentials (substituted into config.json at runtime by the server)
+      # Freephile bot credentials (substituted into config.json at runtime)
       FREEPHILE_WIKI_BOT_USERNAME: "${FREEPHILE_WIKI_BOT_USERNAME:?FREEPHILE_WIKI_BOT_USERNAME must be set in .env}"
       FREEPHILE_WIKI_BOT_PASSWORD: "${FREEPHILE_WIKI_BOT_PASSWORD:?FREEPHILE_WIKI_BOT_PASSWORD must be set in .env}"
-      DISCGOLF_WIKI_BOT_USERNAME: "${DISCGOLF_WIKI_BOT_USERNAME:?DISCGOLF_WIKI_BOT_USERNAME must be set in .env}"
-      DISCGOLF_WIKI_BOT_PASSWORD: "${DISCGOLF_WIKI_BOT_PASSWORD:?DISCGOLF_WIKI_BOT_PASSWORD must be set in .env}"
+      # Hosted OAuth sign-in for vagrant-discgolf (per-user writes). Register a
+      # NEW confidential OAuth 2.0 consumer for this — do not reuse the
+      # existing public/PKCE consumer used by the local stdio dev flow.
+      # See docs/deployment.md#hosted-oauth-sign-in.
+      #
+      # Fronted by the mediawiki-mcp-tls Caddy service (below) at
+      # https://192.168.56.60:3443/mcp — MediaWiki's OAuth2 consumer
+      # registration rejects non-HTTPS callbacks (unless the host is
+      # localhost/127.0.0.1, which only a browser can reach — not Open
+      # WebUI's own backend, which also needs to reach this URL directly).
+      MCP_PUBLIC_URL: "https://192.168.56.60:3443/mcp"
+      MCP_OAUTH_JWT_SIGNING_KEY: "${MCP_OAUTH_JWT_SIGNING_KEY:?MCP_OAUTH_JWT_SIGNING_KEY must be set in .env}"
+      DISCGOLF_WIKI_OAUTH_CLIENT_ID: "${DISCGOLF_WIKI_OAUTH_CLIENT_ID:?DISCGOLF_WIKI_OAUTH_CLIENT_ID must be set in .env}"
+      DISCGOLF_WIKI_OAUTH_CLIENT_SECRET: "${DISCGOLF_WIKI_OAUTH_CLIENT_SECRET:?DISCGOLF_WIKI_OAUTH_CLIENT_SECRET must be set in .env}"
+      # MCP_BIND defaults to 0.0.0.0 in this image (required for Docker port
+      # publishing), which is NOT treated as a "localhost bind" — so the
+      # SDK's automatic localhost allowances for these two checks don't
+      # apply, and they must be set explicitly.
+      MCP_ALLOWED_HOSTS: "192.168.56.60"
+      MCP_ALLOWED_ORIGINS: "http://192.168.56.60:${OPEN_WEBUI_PORT:-8080}"
       # The VM sits directly on Meza's 192.168.56.0/24 private network, so the
       # wiki is reachable without any Docker host-networking tricks. Still
       # keep this as an app-level SSRF allowlist, independent of network
@@ -99,15 +149,38 @@ services:
       # HTTPS calls to the wiki succeed.
       NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/meza.crt
     volumes:
-      # Reuse the config already in your meza workspace (NFS-synced repos tree)
-      - /home/user/repos/meza/.vscode/mediawiki-mcp-config.json:/app/config.json:ro
+      # Config lives in this repo now (vm/mediawiki-mcp-config.json), not the
+      # NFS-synced meza workspace, so it's versioned alongside this stack.
+      - ./mediawiki-mcp-config.json:/app/config.json:ro
       # Grab the meza self-signed CA cert so the MCP server can talk to your wiki over HTTPS
       - /home/user/repos/meza:/usr/local/share/ca-certificates:ro
+      # Persists MCP_OAUTH_PROXY_STORE_FILE (encrypted Hosted OAuth sign-in
+      # state) — without this, a container restart wipes it and signs everyone out.
+      - mediawiki_mcp_data:/app/data
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
       interval: 30s
       timeout: 5s
       retries: 3
+    restart: unless-stopped
+    networks:
+      - ai
+
+  # ── mediawiki-mcp TLS front-end ───────────────────────────────────────────────
+  # Terminates HTTPS at https://192.168.56.60:3443 with a self-signed cert
+  # (vm/certs/, gitignored — regenerate per the comment in .gitignore) so the
+  # Hosted OAuth proxy above has a real, TLS-terminated public URL that both
+  # the sign-in browser AND Open WebUI's own backend can reach.
+  mediawiki-mcp-tls:
+    image: caddy:2-alpine
+    container_name: mediawiki-mcp-tls
+    ports:
+      - "3443:3443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+    depends_on:
+      - mediawiki-mcp
     restart: unless-stopped
     networks:
       - ai
@@ -146,3 +219,4 @@ networks:
 volumes:
   open_webui_data:
   open_terminal_home:
+  mediawiki_mcp_data:

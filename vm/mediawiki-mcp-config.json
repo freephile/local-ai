@@ -1,0 +1,24 @@
+{
+  "allowWikiManagement": true,
+  "defaultWiki": "vagrant-discgolf",
+  "wikis": {
+    "vagrant-discgolf": {
+      "sitename": "Disc Golf Wiki",
+      "server": "https://192.168.56.56",
+      "articlepath": "/discgolf/$1",
+      "scriptpath": "/discgolf",
+      "oauth2ClientId": "${DISCGOLF_WIKI_OAUTH_CLIENT_ID}",
+      "oauth2ClientSecret": "${DISCGOLF_WIKI_OAUTH_CLIENT_SECRET}",
+      "attributeEdits": true
+    },
+    "vagrant-freephile": {
+      "sitename": "Freephile Wiki",
+      "server": "https://192.168.56.56",
+      "articlepath": "/wiki/$1",
+      "scriptpath": "/wiki",
+      "username": "${FREEPHILE_WIKI_BOT_USERNAME}",
+      "password": "${FREEPHILE_WIKI_BOT_PASSWORD}",
+      "attributeEdits": false
+    }
+  }
+}
